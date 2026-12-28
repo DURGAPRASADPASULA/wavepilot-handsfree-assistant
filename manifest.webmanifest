@@ -1,0 +1,54 @@
+{
+  "name": "WavePilot — Hands-Free Controller",
+  "short_name": "WavePilot",
+  "description": "Offline-first mobile hands-free phone controller powered by local hand gestures, head tracking, and hybrid voice commands.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0E1012",
+  "theme_color": "#0E1012",
+  "categories": ["utilities", "accessibility", "productivity"],
+  "icons": [
+    {
+      "src": "/assets/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/assets/icons/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Controller",
+      "short_name": "Control",
+      "url": "/#controller"
+    },
+    {
+      "name": "Sensor Controls",
+      "short_name": "Sensors",
+      "url": "/#sensors"
+    },
+    {
+      "name": "Offline Setup",
+      "short_name": "Offline",
+      "url": "/#offline"
+    }
+  ]
+}

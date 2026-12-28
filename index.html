@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0E1012">
+  <meta name="description" content="Hands-free phone controller using front-camera hand gestures, head movements, and voice commands — online and offline.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="WavePilot">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/assets/icons/favicon.svg">
+  <link rel="apple-touch-icon" href="/assets/icons/icon-192.png">
+  <title>WavePilot — Hands-Free Controller</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Persistent Top Bar -->
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <img src="/assets/icons/favicon.svg" alt="" class="brand-icon" width="28" height="28">
+        <h1 class="brand-title">WavePilot</h1>
+      </div>
+
+      <div class="topbar-actions">
+        <button
+          type="button"
+          id="btn-network-badge"
+          class="status-badge online"
+          title="Tap to switch between Online and Offline mode"
+          aria-live="polite"
+        >
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="network-badge-label">Online</span>
+        </button>
+
+        <button
+          type="button"
+          id="btn-emergency-pause"
+          class="pause-btn"
+          aria-pressed="false"
+        >
+          Pause All
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Scrollable Viewport -->
+    <main id="main-content" class="main-content">
+      <!-- Live Control Banner -->
+      <section class="feedback-strip" aria-live="polite" aria-label="Last detected command">
+        <div class="feedback-row">
+          <div class="feedback-primary">
+            <span id="feedback-icon" class="feedback-icon">◎</span>
+            <div class="feedback-copy">
+              <strong id="feedback-title">Ready for hands-free control</strong>
+              <span id="feedback-sub" class="feedback-sub">Start camera, voice, or try Demo Mode.</span>
+            </div>
+          </div>
+          <span id="feedback-source" class="source-tag">Idle</span>
+        </div>
+        <div class="transcript-row">
+          <span class="transcript-label">Voice</span>
+          <span id="live-transcript" class="transcript-text">Listening paused</span>
+          <span id="voice-engine-tag" class="engine-mini">Auto</span>
+        </div>
+        <div class="cooldown-track" aria-hidden="true">
+          <div id="cooldown-bar" class="cooldown-bar"></div>
+        </div>
+      </section>
+
+      <!-- TAB 1: CONTROLLER / ASSISTANT -->
+      <section id="view-controller" class="tab-view active" aria-label="Hands-free assistant">
+        <!-- Agentic AI Assistant Panel -->
+        <div class="panel assistant-panel">
+          <div class="assistant-hero">
+            <button type="button" id="btn-agent-orb" class="agent-orb" aria-label="Tap to speak a command">
+              <span class="orb-ring" aria-hidden="true"></span>
+              <span class="orb-core" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="2" width="6" height="12" rx="3"/>
+                  <path d="M5 10a7 7 0 0 0 14 0"/>
+                  <path d="M12 17v4"/>
+                </svg>
+              </span>
+            </button>
+            <div class="assistant-hero-copy">
+              <div class="assistant-title-row">
+                <h2>WavePilot Assistant</h2>
+                <span id="agent-state-pill" class="mono-pill teal">Ready</span>
+              </div>
+              <p id="agent-status-text" class="muted small">Tap the mic or type any goal — even multi-step commands like “open YouTube and volume up”.</p>
+            </div>
+          </div>
+
+          <div id="agent-feed" class="agent-feed" aria-live="polite">
+            <div class="agent-msg bot">
+              <div class="agent-msg-text">Hi! I’m ready to help hands-free. Try asking me to open apps, zoom in or out, adjust volume, take a screenshot or photo, save notes, or check battery.</div>
+            </div>
+          </div>
+
+          <div class="agent-chips" aria-label="Suggested commands">
+            <button type="button" class="chip-btn" data-agent-prompt="Open YouTube and volume up">Open YouTube &amp; Vol +</button>
+            <button type="button" class="chip-btn" data-agent-prompt="Zoom in and take screenshot">Zoom + &amp; Screenshot</button>
+            <button type="button" class="chip-btn" data-agent-prompt="Volume on">Volume On</button>
+            <button type="button" class="chip-btn" data-agent-prompt="Take a shot">Take Shot</button>
+            <button type="button" class="chip-btn" data-agent-prompt="Remember buy milk">Save Note</button>
+            <button type="button" class="chip-btn" data-agent-prompt="Check battery">Battery</button>
+            <button type="button" class="chip-btn" data-agent-prompt="What can you do?">Help</button>
+          </div>
+
+          <form id="agent-form" class="agent-form">
+            <input type="text" id="agent-input" placeholder='Ask anything or say a command…' autocomplete="off">
+            <button type="submit" id="btn-agent-send" class="btn btn-sm btn-primary">Send</button>
+          </form>
+        </div>
+
+        <!-- Camera Preview -->
+        <div class="panel camera-panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h2>Camera Control</h2>
+              <span id="sensor-fps-badge" class="mono-pill">0 FPS</span>
+              <span id="sensor-lock-badge" class="lock-pill hidden">Locked</span>
+            </div>
+            <div class="panel-head-right">
+              <button type="button" id="btn-toggle-preview" class="chip-btn">Hide</button>
+            </div>
+          </div>
+
+          <div id="camera-stage-wrap" class="camera-stage-wrap">
+            <div class="camera-stage">
+              <video id="camera-video" playsinline muted autoplay></video>
+              <canvas id="overlay-canvas"></canvas>
+              <div id="camera-empty" class="camera-empty">
+                <p id="camera-empty-text">Camera is off. Start live tracking or try Demo Mode without a camera.</p>
+                <div class="empty-actions">
+                  <button type="button" id="btn-start-camera" class="btn btn-primary">Start Camera</button>
+                  <button type="button" id="btn-start-mock" class="btn btn-secondary">Demo Mode</button>
+                </div>
+              </div>
+              <div id="camera-hud" class="camera-hud hidden">
+                <span id="hud-gesture" class="hud-chip">—</span>
+                <span id="hud-confidence" class="hud-chip mono">0%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="camera-controls">
+            <button type="button" id="btn-camera-toggle" class="btn btn-sm btn-primary">Start Camera</button>
+            <button type="button" id="btn-mock-toggle" class="btn btn-sm btn-secondary">Demo Mode</button>
+            <button type="button" id="btn-voice-toggle" class="btn btn-sm btn-secondary">Start Voice</button>
+            <button type="button" id="btn-quick-calibrate" class="btn btn-sm btn-ghost">Calibrate</button>
+          </div>
+          <p id="sensor-notice" class="notice-line hidden" role="status"></p>
+        </div>
+
+        <!-- Practice Controls (Demo Mode) -->
+        <div id="mock-pad" class="panel mock-pad hidden">
+          <div class="panel-head">
+            <h2>Practice Controls</h2>
+            <span class="mono-pill amber">Demo Active</span>
+          </div>
+          <div class="sim-group">
+            <span class="sim-label">Hand Gestures</span>
+            <div class="sim-grid" id="sim-hand-buttons"></div>
+          </div>
+          <div class="sim-group">
+            <span class="sim-label">Head Movements</span>
+            <div class="sim-grid" id="sim-head-buttons"></div>
+          </div>
+          <div class="sim-group">
+            <span class="sim-label">Type a Voice Command</span>
+            <form id="sim-voice-form" class="sim-voice-form">
+              <input type="text" id="sim-voice-input" placeholder='e.g. "open youtube", "zoom in"' autocomplete="off">
+              <button type="submit" class="btn btn-sm btn-primary">Run</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Quick Controls -->
+        <div class="panel system-panel">
+          <div class="panel-head">
+            <div class="panel-head-left">
+              <h2>Quick Controls</h2>
+              <span id="zoom-badge" class="mono-pill">100%</span>
+              <span id="volume-badge" class="mono-pill">Vol —</span>
+            </div>
+            <button type="button" id="btn-accessibility-setup" class="chip-btn hidden">Enable Phone Control</button>
+          </div>
+
+          <div class="quick-control-grid">
+            <button type="button" id="btn-zoom-out" class="btn btn-sm btn-secondary">Zoom −</button>
+            <button type="button" id="btn-zoom-in" class="btn btn-sm btn-secondary">Zoom +</button>
+            <button type="button" id="btn-volume-on" class="btn btn-sm btn-primary">Vol On</button>
+            <button type="button" id="btn-volume-down" class="btn btn-sm btn-secondary">Vol −</button>
+            <button type="button" id="btn-volume-up" class="btn btn-sm btn-secondary">Vol +</button>
+            <button type="button" id="btn-volume-mute" class="btn btn-sm btn-ghost">Mute</button>
+            <button type="button" id="btn-take-screenshot" class="btn btn-sm btn-secondary">Screenshot</button>
+            <button type="button" id="btn-take-photo" class="btn btn-sm btn-primary">Take Shot</button>
+          </div>
+
+          <form id="open-app-form" class="sim-voice-form">
+            <input type="text" id="open-app-input" list="installed-apps-datalist" placeholder='Open app (e.g. YouTube)' autocomplete="off">
+            <datalist id="installed-apps-datalist">
+              <option value="Camera"></option>
+              <option value="YouTube"></option>
+              <option value="WhatsApp"></option>
+              <option value="Chrome"></option>
+              <option value="Maps"></option>
+              <option value="Settings"></option>
+              <option value="Phone"></option>
+              <option value="Spotify"></option>
+            </datalist>
+            <button type="submit" class="btn btn-sm btn-primary">Open App</button>
+          </form>
+
+          <div class="app-chips">
+            <button type="button" class="chip-btn" data-quick-app="Camera">Camera</button>
+            <button type="button" class="chip-btn" data-quick-app="YouTube">YouTube</button>
+            <button type="button" class="chip-btn" data-quick-app="WhatsApp">WhatsApp</button>
+            <button type="button" class="chip-btn" data-quick-app="Maps">Maps</button>
+            <button type="button" class="chip-btn" data-quick-app="Settings">Settings</button>
+          </div>
+
+          <div id="shot-preview-wrap" class="shot-preview-wrap hidden">
+            <img id="shot-preview-img" alt="Last captured shot preview">
+            <div class="shot-preview-meta">
+              <span id="shot-preview-label" class="tiny muted">Last shot captured</span>
+              <a id="shot-download-link" class="chip-btn" download="wavepilot-shot.png">Save</a>
+              <button type="button" id="btn-close-shot" class="chip-btn">Dismiss</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Hands-Free Workspace -->
+        <div class="panel deck-panel">
+          <div class="deck-tabs" role="tablist" aria-label="Hands-free workspace">
+            <button type="button" class="deck-tab active" data-deck="cards" role="tab" aria-selected="true">Cards</button>
+            <button type="button" class="deck-tab" data-deck="media" role="tab" aria-selected="false">Media</button>
+            <button type="button" class="deck-tab" data-deck="notes" role="tab" aria-selected="false">Notes</button>
+            <button type="button" class="deck-tab" data-deck="intents" role="tab" aria-selected="false">Shortcuts</button>
+          </div>
+
+          <!-- Cards Deck -->
+          <div id="deck-cards" class="deck-view active">
+            <article id="active-card" class="reader-card">
+              <div class="reader-card-top">
+                <span id="card-category" class="reader-cat">Kitchen Mode</span>
+                <span id="card-approved-badge" class="approved-tag hidden">Approved</span>
+              </div>
+              <h3 id="card-title" class="reader-title">Step 1 · Heat the Skillet</h3>
+              <p id="card-body" class="reader-body"></p>
+              <div class="reader-meta">
+                <span id="card-meta" class="mono-subtle">Card 1 of 5</span>
+                <div class="reader-dots" id="card-dots"></div>
+              </div>
+            </article>
+            <div class="deck-actions">
+              <button type="button" id="btn-card-prev" class="btn btn-secondary">← Prev</button>
+              <button type="button" id="btn-card-read" class="btn btn-ghost">Read Aloud</button>
+              <button type="button" id="btn-card-approve" class="btn btn-primary">Approve</button>
+              <button type="button" id="btn-card-next" class="btn btn-secondary">Next →</button>
+            </div>
+          </div>
+
+          <!-- Media Deck -->
+          <div id="deck-media" class="deck-view">
+            <div class="media-card">
+              <div class="media-info">
+                <span class="reader-cat">Now Playing</span>
+                <h3 id="media-title" class="reader-title">Ambient Focus Pulse</h3>
+                <p id="media-artist" class="muted">Focus Audio</p>
+              </div>
+              <div class="media-progress-wrap">
+                <div class="media-progress-track">
+                  <div id="media-progress-bar" class="media-progress-bar"></div>
+                </div>
+                <div class="media-times mono-subtle">
+                  <span id="media-elapsed">0:00</span>
+                  <span id="media-duration">3:04</span>
+                </div>
+              </div>
+              <div class="deck-actions">
+                <button type="button" id="btn-media-prev" class="btn btn-secondary">← Prev</button>
+                <button type="button" id="btn-media-toggle" class="btn btn-primary">Play</button>
+                <button type="button" id="btn-media-next" class="btn btn-secondary">Next →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Notes Deck -->
+          <div id="deck-notes" class="deck-view">
+            <form id="note-form" class="note-form">
+              <input type="text" id="note-input" placeholder="Write a quick hands-free note..." autocomplete="off">
+              <button type="submit" class="btn btn-sm btn-primary">Save</button>
+            </form>
+            <ul id="notes-list" class="notes-list"></ul>
+          </div>
+
+          <!-- Quick Shortcuts -->
+          <div id="deck-intents" class="deck-view">
+            <p class="muted small">Quickly open phone actions hands-free:</p>
+            <div class="intent-grid">
+              <a class="intent-link" href="tel:+15550100">
+                <strong>Phone</strong>
+                <span>Open dialer</span>
+              </a>
+              <a class="intent-link" href="sms:?body=Update%20from%20WavePilot">
+                <strong>Messages</strong>
+                <span>New text</span>
+              </a>
+              <a class="intent-link" href="mailto:?subject=WavePilot%20Note">
+                <strong>Email</strong>
+                <span>New draft</span>
+              </a>
+              <button type="button" id="btn-share-intent" class="intent-link intent-btn">
+                <strong>Share</strong>
+                <span>Send current card</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Privacy Note -->
+        <aside class="sandbox-note" aria-label="Privacy and control tips">
+          <strong>Private &amp; On-Device</strong>
+          <p>All camera tracking stays on your phone—no video is ever uploaded. To zoom, scroll, and take screenshots inside other apps, turn on <strong>WavePilot</strong> in your phone's Accessibility settings.</p>
+        </aside>
+      </section>
+
+      <!-- TAB 2: SENSORS -->
+      <section id="view-sensors" class="tab-view" aria-label="Sensor tuning and calibration">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Hand Gestures</h2>
+            <label class="switch">
+              <input type="checkbox" id="toggle-hand-enabled">
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <p id="hand-model-status" class="muted small">Tracks hand gestures directly on your phone.</p>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="slider-confidence">Detection Sensitivity</label>
+              <span id="val-confidence" class="mono">65%</span>
+            </div>
+            <input type="range" id="slider-confidence" min="30" max="95" step="5" value="65">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="slider-cooldown">Delay Between Actions</label>
+              <span id="val-cooldown" class="mono">750 ms</span>
+            </div>
+            <input type="range" id="slider-cooldown" min="300" max="2000" step="50" value="750">
+          </div>
+
+          <div class="toggle-grid">
+            <label class="inline-check">
+              <input type="checkbox" id="toggle-skeleton">
+              <span>Show Hand Guide</span>
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="toggle-mirror">
+              <span>Mirror Front Camera</span>
+            </label>
+          </div>
+
+          <div id="hand-ref-grid" class="ref-grid"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Head Tracking</h2>
+            <label class="switch">
+              <input type="checkbox" id="toggle-head-enabled">
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <p id="head-model-status" class="muted small">Tracks nods, shakes, and tilts directly on your phone.</p>
+
+          <div class="pose-calibrate-row">
+            <canvas id="pose-gauge" width="160" height="160" aria-label="Live head pose gauge"></canvas>
+            <div class="pose-meta">
+              <div class="pose-readouts mono">
+                <div>Up / Down: <strong id="readout-pitch">0.0°</strong></div>
+                <div>Left / Right: <strong id="readout-yaw">0.0°</strong></div>
+                <div>Tilt: <strong id="readout-roll">0.0°</strong></div>
+              </div>
+              <button type="button" id="btn-calibrate-head" class="btn btn-primary">Calibrate Center</button>
+              <span id="calibration-time" class="muted tiny">Not calibrated yet</span>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="slider-deadzone">Rest Zone</label>
+              <span id="val-deadzone" class="mono">8°</span>
+            </div>
+            <input type="range" id="slider-deadzone" min="2" max="20" step="1" value="8">
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="slider-head-sens">Response Speed</label>
+              <span id="val-head-sens" class="mono">1.0×</span>
+            </div>
+            <input type="range" id="slider-head-sens" min="0.5" max="1.8" step="0.1" value="1.0">
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Voice Commands</h2>
+            <label class="switch">
+              <input type="checkbox" id="toggle-voice-enabled">
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+
+          <div class="segmented" role="radiogroup" aria-label="Voice mode">
+            <button type="button" class="seg-btn active" data-voice-mode="auto">Auto</button>
+            <button type="button" class="seg-btn" data-voice-mode="online">Online</button>
+            <button type="button" class="seg-btn" data-voice-mode="offline">Offline</button>
+          </div>
+
+          <div class="mic-meter-wrap">
+            <span class="muted tiny">Mic Level</span>
+            <div class="mic-meter-track"><div id="mic-meter-bar" class="mic-meter-bar"></div></div>
+          </div>
+          <p class="muted small">Offline mode responds to simple sound cues (single tap → Select, double tap → Next, hum → Scroll Down) and your saved voice shortcuts below.</p>
+
+          <form id="train-voice-form" class="train-form">
+            <input type="text" id="train-label-input" placeholder='Shortcut name (e.g. "Next")' required>
+            <select id="train-action-select"></select>
+            <button type="submit" id="btn-train-voice" class="btn btn-sm btn-primary">Record</button>
+          </form>
+          <p id="train-status" class="muted tiny"></p>
+          <ul id="voice-profile-list" class="profile-list"></ul>
+        </div>
+
+        <div class="panel">
+          <h2>Battery &amp; Comfort</h2>
+          <div class="setting-row">
+            <span>Battery Saver</span>
+            <div class="segmented compact" role="radiogroup" aria-label="Speed target">
+              <button type="button" class="seg-btn" data-fps="30">Fast</button>
+              <button type="button" class="seg-btn active" data-fps="15">Balanced</button>
+              <button type="button" class="seg-btn" data-fps="8">Eco</button>
+            </div>
+          </div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Sound Cues</span>
+              <input type="checkbox" id="toggle-audio-cues">
+            </label>
+            <label class="toggle-row">
+              <span>Vibration Feedback</span>
+              <input type="checkbox" id="toggle-haptics">
+            </label>
+            <label class="toggle-row">
+              <span>High-Contrast Mode</span>
+              <input type="checkbox" id="toggle-high-contrast">
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: MAPPINGS -->
+      <section id="view-mappings" class="tab-view" aria-label="Custom gesture and voice mappings">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Hand Gesture Actions</h2>
+            <button type="button" id="btn-reset-mappings" class="chip-btn">Reset Defaults</button>
+          </div>
+          <div id="hand-mapping-list" class="mapping-list"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Head Movement Actions</h2>
+          <div id="head-mapping-list" class="mapping-list"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Voice Phrases</h2>
+          <form id="add-voice-mapping-form" class="add-mapping-form">
+            <input type="text" id="new-phrase-input" placeholder='Phrase (e.g. "open maps")' required>
+            <select id="new-phrase-action"></select>
+            <button type="submit" class="btn btn-sm btn-primary">Add</button>
+          </form>
+          <div id="voice-mapping-list" class="mapping-list"></div>
+        </div>
+
+        <div class="panel">
+          <h2>Backup Settings</h2>
+          <div class="backup-actions">
+            <button type="button" id="btn-export-config" class="btn btn-secondary">Save Backup</button>
+            <label class="btn btn-ghost file-btn">
+              Restore Backup
+              <input type="file" id="input-import-config" accept="application/json" hidden>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: OFFLINE -->
+      <section id="view-offline" class="tab-view" aria-label="Offline availability and tips">
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Offline Status</h2>
+            <span id="sw-status-pill" class="mono-pill">Checking</span>
+          </div>
+
+          <div class="stat-grid">
+            <div class="stat-box">
+              <span class="muted tiny">App Screens</span>
+              <strong id="stat-shell-count" class="mono">—</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted tiny">Tracking Packs</span>
+              <strong id="stat-model-count" class="mono">—</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted tiny">Saved Notes</span>
+              <strong id="stat-notes-count" class="mono">—</strong>
+            </div>
+            <div class="stat-box">
+              <span class="muted tiny">Space Used</span>
+              <strong id="stat-storage-used" class="mono">—</strong>
+            </div>
+          </div>
+
+          <div class="backup-actions">
+            <button type="button" id="btn-precache" class="btn btn-primary">Save for Offline</button>
+            <button type="button" id="btn-install-pwa" class="btn btn-secondary hidden">Install App</button>
+            <button type="button" id="btn-refresh-offline" class="btn btn-ghost">Refresh</button>
+          </div>
+          <p id="install-hint" class="muted tiny">Add WavePilot to your Home Screen for one-tap access anytime.</p>
+        </div>
+
+        <div class="panel">
+          <h2>Included Feature Packs</h2>
+          <p class="muted small">Everything runs directly on your device without sending camera or mic data away.</p>
+          <ul id="model-manifest-list" class="manifest-list"></ul>
+        </div>
+
+        <div class="panel">
+          <h2>Tips for Best Results</h2>
+          <ol class="guide-list">
+            <li><strong>Steady Phone Mount:</strong> Prop your phone facing you at eye level for reliable hand and head control.</li>
+            <li><strong>Good Lighting:</strong> Avoid strong backlighting behind your face or hands when using the front camera.</li>
+            <li><strong>Full Phone Control:</strong> Enable <em>WavePilot</em> in your phone's Accessibility settings to zoom, scroll, and take screenshots inside other apps.</li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Thumb-Reachable Navigation -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button type="button" class="nav-btn active" data-tab="controller" aria-current="page">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>
+        </svg>
+        <span>Controller</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="sensors">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"/>
+          <path d="M4 7h16"/>
+          <circle cx="9" cy="7" r="2.5"/>
+          <path d="M4 17h16"/>
+          <circle cx="15" cy="17" r="2.5"/>
+        </svg>
+        <span>Sensors</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="mappings">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="7" height="6" rx="1.5"/>
+          <rect x="14" y="4" width="7" height="6" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="6" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="6" rx="1.5"/>
+        </svg>
+        <span>Mappings</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="offline">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v12"/>
+          <path d="m7 10 5 5 5-5"/>
+          <path d="M5 21h14"/>
+        </svg>
+        <span>Offline</span>
+      </button>
+    </nav>
+  </div>
+
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>

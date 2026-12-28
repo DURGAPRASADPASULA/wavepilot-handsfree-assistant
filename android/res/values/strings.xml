@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WavePilot</string>
+    <string name="accessibility_service_label">WavePilot Hands-Free Control</string>
+    <string name="accessibility_service_description">Lets WavePilot perform hands-free zoom in/out gestures, scrolling, back/home navigation, and screenshots on your voice or gesture commands.</string>
+</resources>

@@ -1,0 +1,16 @@
+node_modules/
+.env*
+.DS_Store
+*.pem
+*.key
+*.crt
+*.jks
+*.keystore
+*.idsig
+android/build/
+# Local downloaded binary ML models (run `npm run download-models` to fetch)
+assets/models/*.task
+assets/models/wasm/*.wasm
+assets/models/wasm/*.js
+assets/models/voice/*.zip
+assets/vendor/*.mjs
