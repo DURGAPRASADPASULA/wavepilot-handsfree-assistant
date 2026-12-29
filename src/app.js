@@ -335,13 +335,8 @@ function setNativeVolume(mode) {
 
 function captureScreenshot() {
   const bridge = nativeBridge();
-  if (bridge?.takeScreenshot) {
-    const ok = bridge.takeScreenshot();
-    if (!ok) {
-      showNotice('Enable WavePilot in Accessibility settings to take screenshots.', 5000);
-    } else {
-      triggerFeedback('approve', state.settings);
-    }
+  if (bridge?.takeScreenshot && bridge.takeScreenshot()) {
+    triggerFeedback('approve', state.settings);
     return;
   }
   captureCanvasSnapshot('Screen preview saved');
@@ -423,14 +418,7 @@ function syncNativeCapabilitiesUI() {
   const bridge = nativeBridge();
   const btn = $('btn-accessibility-setup');
   if (btn) {
-    if (bridge?.isAccessibilityEnabled) {
-      const enabled = bridge.isAccessibilityEnabled();
-      btn.classList.remove('hidden');
-      btn.textContent = enabled ? 'OS Control On' : 'Enable OS Control';
-      btn.classList.toggle('active-toggle', !enabled);
-    } else {
-      btn.classList.add('hidden');
-    }
+    btn.classList.add('hidden');
   }
   if (bridge?.getInstalledAppsJson) {
     try {

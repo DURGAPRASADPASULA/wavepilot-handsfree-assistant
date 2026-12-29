@@ -467,8 +467,8 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface public boolean isNativeAndroid() { return true; }
-        @JavascriptInterface public String getVersion() { return "2.1.0"; }
-        @JavascriptInterface public boolean isAccessibilityEnabled() { return WavePilotAccessibilityService.isConnected(); }
+        @JavascriptInterface public String getVersion() { return "2.2.0"; }
+        @JavascriptInterface public boolean isAccessibilityEnabled() { return false; }
 
         @JavascriptInterface
         public boolean hasNativeSpeech() {
@@ -569,57 +569,56 @@ public class MainActivity extends Activity {
                     Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(intent);
-                    Toast.makeText(context, "Turn on \"WavePilot Hands-Free Control\" for full phone control", Toast.LENGTH_LONG).show();
-                } catch (Exception e) {
-                    Toast.makeText(context, "Unable to open Accessibility settings.", Toast.LENGTH_SHORT).show();
-                }
+                } catch (Exception ignored) {}
             });
         }
 
         @JavascriptInterface
         public boolean zoomIn() {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.performZoom(true);
+            return false;
         }
 
         @JavascriptInterface
         public boolean zoomOut() {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.performZoom(false);
+            return false;
         }
 
         @JavascriptInterface
         public boolean globalScroll(boolean down) {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.performScroll(down);
+            return false;
         }
 
         @JavascriptInterface
         public boolean globalSwipe(boolean right) {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.performSwipeHorizontal(right);
+            return false;
         }
 
         @JavascriptInterface
         public boolean globalBack() {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.pressBack();
+            runOnUiThread(() -> {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                }
+            });
+            return true;
         }
 
         @JavascriptInterface
         public boolean globalHome() {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            return svc != null && svc.pressHome();
+            runOnUiThread(() -> {
+                try {
+                    Intent home = new Intent(Intent.ACTION_MAIN);
+                    home.addCategory(Intent.CATEGORY_HOME);
+                    home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(home);
+                } catch (Exception ignored) {}
+            });
+            return true;
         }
 
         @JavascriptInterface
         public boolean takeScreenshot() {
-            WavePilotAccessibilityService svc = WavePilotAccessibilityService.getInstance();
-            if (svc == null) {
-                runOnUiThread(() -> Toast.makeText(context, "Turn on WavePilot in Accessibility settings to take screenshots.", Toast.LENGTH_LONG).show());
-                return false;
-            }
-            return svc.takeScreenshotAction();
+            return false;
         }
 
         @JavascriptInterface
