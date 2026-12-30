@@ -45,60 +45,42 @@ export class LocalHandTracker {
     this.status = 'loading';
     this.error = null;
 
-    try {
-      const checkTask = await fetch('/assets/models/hand_landmarker.task', { method: 'HEAD' });
-      const checkWasm = await fetch('/assets/models/wasm/vision_wasm_internal.wasm', { method: 'HEAD' });
-      const checkSdk = await fetch('/assets/vendor/vision_bundle.mjs', { method: 'HEAD' });
-      if (!checkTask.ok || !checkWasm.ok || !checkSdk.ok) {
-        this.status = 'missing';
-        this.error = 'Hand tracking pack is not installed yet.';
-        return { ok: false, reason: 'missing', error: this.error };
-      }
+    const preferCpu = Boolean(window.WavePilotNative);
+    const delegates = preferCpu ? ['CPU', 'GPU'] : ['GPU', 'CPU'];
 
+    try {
       const visionModule = await import('/assets/vendor/vision_bundle.mjs');
       const { FilesetResolver, HandLandmarker } = visionModule;
       const wasmFileset = await FilesetResolver.forVisionTasks('/assets/models/wasm');
 
-      this.landmarker = await HandLandmarker.createFromOptions(wasmFileset, {
-        baseOptions: {
-          modelAssetPath: '/assets/models/hand_landmarker.task',
-          delegate: 'GPU'
-        },
-        runningMode: 'VIDEO',
-        numHands: 1,
-        minHandDetectionConfidence: minConfidence,
-        minHandPresenceConfidence: minConfidence,
-        minTrackingConfidence: Math.max(0.4, minConfidence - 0.1)
-      });
-
-      this.ready = true;
-      this.status = 'ready';
-      return { ok: true, mode: 'local-mediapipe' };
-    } catch (err) {
-      // Try CPU fallback if GPU delegate fails on older mobile WebView
-      try {
-        const visionModule = await import('/assets/vendor/vision_bundle.mjs');
-        const { FilesetResolver, HandLandmarker } = visionModule;
-        const wasmFileset = await FilesetResolver.forVisionTasks('/assets/models/wasm');
-        this.landmarker = await HandLandmarker.createFromOptions(wasmFileset, {
-          baseOptions: {
-            modelAssetPath: '/assets/models/hand_landmarker.task',
-            delegate: 'CPU'
-          },
-          runningMode: 'VIDEO',
-          numHands: 1,
-          minHandDetectionConfidence: minConfidence,
-          minHandPresenceConfidence: minConfidence,
-          minTrackingConfidence: Math.max(0.4, minConfidence - 0.1)
-        });
-        this.ready = true;
-        this.status = 'ready';
-        return { ok: true, mode: 'local-mediapipe-cpu' };
-      } catch (fallbackErr) {
-        this.status = 'error';
-        this.error = fallbackErr?.message || err?.message || 'Unable to initialize HandLandmarker';
-        return { ok: false, reason: 'error', error: this.error };
+      let lastErr = null;
+      for (const delegate of delegates) {
+        try {
+          this.landmarker = await HandLandmarker.createFromOptions(wasmFileset, {
+            baseOptions: {
+              modelAssetPath: '/assets/models/hand_landmarker.task',
+              delegate
+            },
+            runningMode: 'VIDEO',
+            numHands: 1,
+            minHandDetectionConfidence: minConfidence,
+            minHandPresenceConfidence: minConfidence,
+            minTrackingConfidence: Math.max(0.4, minConfidence - 0.1)
+          });
+          this.ready = true;
+          this.status = 'ready';
+          return { ok: true, mode: delegate === 'CPU' ? 'local-cpu' : 'local-gpu' };
+        } catch (delegateErr) {
+          lastErr = delegateErr;
+        }
       }
+      throw lastErr || new Error('Could not start hand tracking');
+    } catch (err) {
+      this.status = 'error';
+      this.error = err?.message?.includes('404') || err?.message?.includes('Failed to fetch')
+        ? 'Hand tracking pack is not installed yet.'
+        : 'Hand tracking could not start on this device. Try Demo Mode.';
+      return { ok: false, reason: 'error', error: this.error };
     }
   }
 

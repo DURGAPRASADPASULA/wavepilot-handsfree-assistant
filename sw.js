@@ -5,7 +5,7 @@
  * - Stale-while-revalidate for JS/CSS shell assets
  * - Graceful offline fallback for navigations
  */
-const SW_VERSION = 'wavepilot-v2.2.0';
+const SW_VERSION = 'wavepilot-v2.3.0';
 const SHELL_CACHE = `${SW_VERSION}-shell`;
 const MODEL_CACHE = `${SW_VERSION}-models`;
 

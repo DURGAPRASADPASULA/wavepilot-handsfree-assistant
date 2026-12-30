@@ -7,9 +7,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
@@ -23,16 +27,24 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -49,23 +61,33 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Native Android shell for WavePilot Agentic AI Assistant.
- * Serves bundled assets over https://appassets.androidplatform.net/ (100% offline-capable)
- * and bridges real Android SpeechRecognizer, TextToSpeech, AudioManager, PackageManager,
- * BatteryManager, Vibrator, Camera, and AccessibilityService gestures.
+ * Native Android shell for WavePilot Agentic AI Assistant (v2.3.0).
+ * Fixes:
+ * - Proper system bar & display cutout insets for Android 15 (targetSdk 35)
+ * - Fast HEAD / OPTIONS / 404 handling in shouldInterceptRequest (zero DNS hangs)
+ * - Non-blocking cached model manifest (openFd) & background installed-apps scan
+ * - Resilient SpeechRecognizer with automatic fallback to system voice dialog
+ * - Console logging, error recovery, and safe try/catch around all OEM APIs
  */
 public class MainActivity extends Activity {
 
+    private static final String TAG = "WavePilot";
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_URL = "https://" + APP_HOST + "/index.html";
     private static final int PERMISSION_REQUEST_CODE = 1001;
+    private static final int REQUEST_VOICE_DIALOG = 1002;
+    private static final int BG_COLOR = Color.parseColor("#0E1012");
 
+    private FrameLayout rootContainer;
     private WebView webView;
     private PermissionRequest pendingPermissionRequest;
     private SpeechRecognizer speechRecognizer;
     private TextToSpeech tts;
-    private boolean ttsReady = false;
-    private boolean speechActive = false;
+    private volatile boolean ttsReady = false;
+    private volatile boolean speechActive = false;
+    private volatile boolean speechRetriedOnline = false;
+    private volatile String cachedModelManifestJson = null;
+    private volatile String cachedAppsJson = "[]";
 
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     @Override
@@ -73,13 +95,51 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         Window window = getWindow();
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        window.setStatusBarColor(Color.parseColor("#0E1012"));
-        window.setNavigationBarColor(Color.parseColor("#0E1012"));
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            window.setStatusBarColor(BG_COLOR);
+            window.setNavigationBarColor(BG_COLOR);
+        } catch (Throwable ignored) {
+        }
+
+        // Wrap WebView inside a FrameLayout so Android 15 edge-to-edge bars never overlap buttons
+        rootContainer = new FrameLayout(this);
+        rootContainer.setBackgroundColor(BG_COLOR);
+        rootContainer.setFitsSystemWindows(false);
+        rootContainer.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+            int left = 0, top = 0, right = 0, bottom = 0;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = windowInsets.getInsets(
+                        WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()
+                                | WindowInsets.Type.ime()
+                );
+                left = bars.left;
+                top = bars.top;
+                right = bars.right;
+                bottom = bars.bottom;
+            } else {
+                left = windowInsets.getSystemWindowInsetLeft();
+                top = windowInsets.getSystemWindowInsetTop();
+                right = windowInsets.getSystemWindowInsetRight();
+                bottom = windowInsets.getSystemWindowInsetBottom();
+            }
+            view.setPadding(left, top, right, bottom);
+            return windowInsets;
+        });
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.parseColor("#0E1012"));
-        setContentView(webView);
+        webView.setBackgroundColor(BG_COLOR);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+        );
+        rootContainer.addView(webView, lp);
+        setContentView(rootContainer);
+        rootContainer.requestApplyInsets();
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -88,10 +148,13 @@ public class MainActivity extends Activity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
-        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setTextZoom(100);
 
         webView.addJavascriptInterface(new WavePilotNativeBridge(this), "WavePilotNative");
@@ -99,20 +162,52 @@ public class MainActivity extends Activity {
         webView.setWebChromeClient(new SensorWebChromeClient());
 
         initTts();
-        requestSensorPermissionsIfNeeded();
+        preloadCachesInBackground();
         webView.loadUrl(APP_URL);
+        requestSensorPermissionsIfNeeded();
+    }
+
+    private void preloadCachesInBackground() {
+        new Thread(() -> {
+            try {
+                cachedModelManifestJson = buildModelManifestJson(getAssets());
+            } catch (Throwable ignored) {
+            }
+            try {
+                cachedAppsJson = scanInstalledAppsJson(MainActivity.this);
+            } catch (Throwable ignored) {
+            }
+        }, "wp-preload").start();
     }
 
     private void initTts() {
         try {
-            tts = new TextToSpeech(this, status -> {
+            tts = new TextToSpeech(getApplicationContext(), status -> {
                 if (status == TextToSpeech.SUCCESS && tts != null) {
-                    int res = tts.setLanguage(Locale.getDefault());
-                    ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED);
+                    try {
+                        int res = tts.setLanguage(Locale.getDefault());
+                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            res = tts.setLanguage(Locale.US);
+                        }
+                        ttsReady = (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED);
+                    } catch (Throwable ignored) {
+                        ttsReady = false;
+                    }
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             ttsReady = false;
+        }
+    }
+
+    private boolean isNetworkAvailable() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            NetworkInfo active = cm.getActiveNetworkInfo();
+            return active != null && active.isConnected();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -130,7 +225,19 @@ public class MainActivity extends Activity {
                     webView.evaluateJavascript(js, null);
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void launchVoiceDialogFallback() {
+        try {
+            Intent dialogIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            dialogIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            dialogIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            dialogIntent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a command for WavePilot");
+            startActivityForResult(dialogIntent, REQUEST_VOICE_DIALOG);
+        } catch (Throwable e) {
+            emitSpeechEvent("", false, "unavailable", false);
         }
     }
 
@@ -142,64 +249,105 @@ public class MainActivity extends Activity {
                 return;
             }
             if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                emitSpeechEvent("", false, "unavailable", false);
+                launchVoiceDialogFallback();
                 return;
             }
-            stopAndroidSpeechInternal();
-            try {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
-                speechRecognizer.setRecognitionListener(new RecognitionListener() {
-                    @Override public void onReadyForSpeech(Bundle params) { emitSpeechEvent("", false, "", true); }
-                    @Override public void onBeginningOfSpeech() {}
-                    @Override public void onRmsChanged(float rmsdB) {}
-                    @Override public void onBufferReceived(byte[] buffer) {}
-                    @Override public void onEndOfSpeech() {}
-                    @Override public void onEvent(int eventType, Bundle params) {}
-
-                    @Override
-                    public void onError(int error) {
-                        speechActive = false;
-                        String msg = error == SpeechRecognizer.ERROR_NO_MATCH ? "no-match"
-                                : error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ? "timeout"
-                                : error == SpeechRecognizer.ERROR_NETWORK ? "network"
-                                : error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ? "mic-permission"
-                                : "error-" + error;
-                        emitSpeechEvent("", false, msg, false);
-                    }
-
-                    @Override
-                    public void onResults(Bundle results) {
-                        speechActive = false;
-                        ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                        String text = (list != null && !list.isEmpty()) ? list.get(0) : "";
-                        emitSpeechEvent(text, true, "", false);
-                    }
-
-                    @Override
-                    public void onPartialResults(Bundle partialResults) {
-                        ArrayList<String> list = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
-                        String text = (list != null && !list.isEmpty()) ? list.get(0) : "";
-                        if (!text.isEmpty()) {
-                            emitSpeechEvent(text, false, "", true);
-                        }
-                    }
-                });
-
-                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
-                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
-                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
-                if (preferOffline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
-                }
-                speechActive = true;
-                speechRecognizer.startListening(intent);
-            } catch (Exception e) {
-                speechActive = false;
-                emitSpeechEvent("", false, "start-failed", false);
-            }
+            speechRetriedOnline = false;
+            startInlineRecognizer(preferOffline);
         });
+    }
+
+    private void startInlineRecognizer(boolean preferOffline) {
+        stopAndroidSpeechInternal();
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle params) { emitSpeechEvent("", false, "", true); }
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onRmsChanged(float rmsdB) {}
+                @Override public void onBufferReceived(byte[] buffer) {}
+                @Override public void onEndOfSpeech() {}
+                @Override public void onEvent(int eventType, Bundle params) {}
+
+                @Override
+                public void onError(int error) {
+                    speechActive = false;
+                    Log.w(TAG, "SpeechRecognizer error: " + error);
+                    // Retry once without EXTRA_PREFER_OFFLINE if offline language pack is absent and online
+                    if (preferOffline && !speechRetriedOnline && isNetworkAvailable()
+                            && (error == SpeechRecognizer.ERROR_NO_MATCH
+                            || error == SpeechRecognizer.ERROR_SERVER
+                            || error == SpeechRecognizer.ERROR_NETWORK
+                            || error == 12 /* ERROR_LANGUAGE_NOT_SUPPORTED */
+                            || error == 13 /* ERROR_LANGUAGE_UNAVAILABLE */)) {
+                        speechRetriedOnline = true;
+                        startInlineRecognizer(false);
+                        return;
+                    }
+                    // If inline recognizer service fails to bind on OEM devices, open system voice prompt
+                    if (error == SpeechRecognizer.ERROR_CLIENT
+                            || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            || error == 10 /* ERROR_TOO_MANY_REQUESTS */) {
+                        launchVoiceDialogFallback();
+                        return;
+                    }
+                    String msg = error == SpeechRecognizer.ERROR_NO_MATCH ? "no-match"
+                            : error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ? "timeout"
+                            : error == SpeechRecognizer.ERROR_NETWORK ? "network"
+                            : error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ? "mic-permission"
+                            : "error-" + error;
+                    emitSpeechEvent("", false, msg, false);
+                }
+
+                @Override
+                public void onResults(Bundle results) {
+                    speechActive = false;
+                    ArrayList<String> list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    String text = (list != null && !list.isEmpty()) ? list.get(0) : "";
+                    emitSpeechEvent(text, true, "", false);
+                }
+
+                @Override
+                public void onPartialResults(Bundle partialResults) {
+                    ArrayList<String> list = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    String text = (list != null && !list.isEmpty()) ? list.get(0) : "";
+                    if (!text.isEmpty()) {
+                        emitSpeechEvent(text, false, "", true);
+                    }
+                }
+            });
+
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            if (preferOffline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            }
+            speechActive = true;
+            speechRecognizer.startListening(intent);
+        } catch (Throwable e) {
+            speechActive = false;
+            Log.e(TAG, "Inline speech failed, trying dialog", e);
+            launchVoiceDialogFallback();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_VOICE_DIALOG) {
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                String text = (matches != null && !matches.isEmpty()) ? matches.get(0) : "";
+                if (!text.isEmpty()) {
+                    emitSpeechEvent(text, true, "", false);
+                    return;
+                }
+            }
+            emitSpeechEvent("", false, "no-match", false);
+        }
     }
 
     private void stopAndroidSpeechInternal() {
@@ -208,22 +356,25 @@ public class MainActivity extends Activity {
             try {
                 speechRecognizer.cancel();
                 speechRecognizer.destroy();
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             speechRecognizer = null;
         }
     }
 
     private void requestSensorPermissionsIfNeeded() {
-        List<String> needed = new ArrayList<>();
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.CAMERA);
-        }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            needed.add(Manifest.permission.RECORD_AUDIO);
-        }
-        if (!needed.isEmpty()) {
-            requestPermissions(needed.toArray(new String[0]), PERMISSION_REQUEST_CODE);
+        try {
+            List<String> needed = new ArrayList<>();
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.CAMERA);
+            }
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.RECORD_AUDIO);
+            }
+            if (!needed.isEmpty()) {
+                requestPermissions(needed.toArray(new String[0]), PERMISSION_REQUEST_CODE);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -234,20 +385,23 @@ public class MainActivity extends Activity {
             final PermissionRequest req = pendingPermissionRequest;
             pendingPermissionRequest = null;
             runOnUiThread(() -> {
-                List<String> grant = new ArrayList<>();
-                for (String res : req.getResources()) {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
-                            && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                        grant.add(res);
-                    } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
-                            && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        grant.add(res);
+                try {
+                    List<String> grant = new ArrayList<>();
+                    for (String res : req.getResources()) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                                && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                            grant.add(res);
+                        } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            grant.add(res);
+                        }
                     }
-                }
-                if (!grant.isEmpty()) {
-                    req.grant(grant.toArray(new String[0]));
-                } else {
-                    req.deny();
+                    if (!grant.isEmpty()) {
+                        req.grant(grant.toArray(new String[0]));
+                    } else {
+                        req.deny();
+                    }
+                } catch (Throwable ignored) {
                 }
             });
         }
@@ -282,12 +436,16 @@ public class MainActivity extends Activity {
             try {
                 tts.stop();
                 tts.shutdown();
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             tts = null;
         }
         if (webView != null) {
-            webView.destroy();
+            try {
+                rootContainer.removeView(webView);
+                webView.destroy();
+            } catch (Throwable ignored) {
+            }
             webView = null;
         }
         super.onDestroy();
@@ -295,34 +453,45 @@ public class MainActivity extends Activity {
 
     private class SensorWebChromeClient extends WebChromeClient {
         @Override
+        public boolean onConsoleMessage(ConsoleMessage cm) {
+            if (cm != null) {
+                Log.d(TAG + "Web", cm.messageLevel() + " [" + cm.sourceId() + ":" + cm.lineNumber() + "] " + cm.message());
+            }
+            return true;
+        }
+
+        @Override
         public void onPermissionRequest(final PermissionRequest request) {
             runOnUiThread(() -> {
-                List<String> neededOs = new ArrayList<>();
-                List<String> grantNow = new ArrayList<>();
-                for (String res : request.getResources()) {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
-                        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                            grantNow.add(res);
-                        } else {
-                            neededOs.add(Manifest.permission.CAMERA);
-                        }
-                    } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            grantNow.add(res);
-                        } else {
-                            neededOs.add(Manifest.permission.RECORD_AUDIO);
+                try {
+                    List<String> neededOs = new ArrayList<>();
+                    List<String> grantNow = new ArrayList<>();
+                    for (String res : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                grantNow.add(res);
+                            } else {
+                                neededOs.add(Manifest.permission.CAMERA);
+                            }
+                        } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                grantNow.add(res);
+                            } else {
+                                neededOs.add(Manifest.permission.RECORD_AUDIO);
+                            }
                         }
                     }
-                }
-                if (neededOs.isEmpty()) {
-                    if (!grantNow.isEmpty()) {
-                        request.grant(grantNow.toArray(new String[0]));
+                    if (neededOs.isEmpty()) {
+                        if (!grantNow.isEmpty()) {
+                            request.grant(grantNow.toArray(new String[0]));
+                        } else {
+                            request.deny();
+                        }
                     } else {
-                        request.deny();
+                        pendingPermissionRequest = request;
+                        requestPermissions(neededOs.toArray(new String[0]), PERMISSION_REQUEST_CODE);
                     }
-                } else {
-                    pendingPermissionRequest = request;
-                    requestPermissions(neededOs.toArray(new String[0]), PERMISSION_REQUEST_CODE);
+                } catch (Throwable ignored) {
                 }
             });
         }
@@ -336,13 +505,32 @@ public class MainActivity extends Activity {
         }
 
         @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            if (request != null && request.isForMainFrame()) {
+                Log.e(TAG, "Main frame load error: " + (error != null ? error.getDescription() : "unknown"));
+                String fallback = "<html><body style='background:#0E1012;color:#F4F6F8;font-family:sans-serif;padding:32px;text-align:center;'>"
+                        + "<h2>WavePilot</h2><p style='color:#9AA3AE'>Unable to load app screen. Tap below to reload.</p>"
+                        + "<button onclick='location.href=\"" + APP_URL + "\"' style='padding:12px 24px;border-radius:10px;border:none;background:#14B8A6;color:#042F2C;font-weight:700;font-size:16px;'>Reload</button>"
+                        + "</body></html>";
+                view.loadDataWithBaseURL(APP_URL, fallback, "text/html", "utf-8", null);
+            }
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            Log.e(TAG, "WebView render process gone — reloading");
+            recreate();
+            return true;
+        }
+
+        @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
             String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
             if ("tel".equals(scheme) || "sms".equals(scheme) || "mailto".equals(scheme)) {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     Toast.makeText(MainActivity.this, "No app available for that action.", Toast.LENGTH_SHORT).show();
                 }
                 return true;
@@ -352,7 +540,7 @@ public class MainActivity extends Activity {
             }
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW, uri));
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             return true;
         }
@@ -360,37 +548,76 @@ public class MainActivity extends Activity {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             Uri uri = request.getUrl();
-            if (!APP_HOST.equals(uri.getHost())) {
+            if (uri == null || !APP_HOST.equals(uri.getHost())) {
                 return super.shouldInterceptRequest(view, request);
+            }
+
+            String method = request.getMethod() != null ? request.getMethod().toUpperCase(Locale.ROOT) : "GET";
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "https://" + APP_HOST);
+            headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+            headers.put("Cache-Control", "no-cache");
+
+            if ("OPTIONS".equals(method)) {
+                return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", headers, new ByteArrayInputStream(new byte[0]));
             }
 
             String path = uri.getPath();
             if (path == null || path.isEmpty() || "/".equals(path)) {
                 path = "/index.html";
             }
+            while (path.startsWith("//")) {
+                path = path.substring(1);
+            }
 
             if ("/api/model-manifest".equals(path)) {
-                byte[] bytes = buildModelManifestJson(assets).getBytes(StandardCharsets.UTF_8);
-                Map<String, String> headers = new HashMap<>();
+                String json = cachedModelManifestJson != null ? cachedModelManifestJson : buildModelManifestJson(assets);
+                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
                 headers.put("Cache-Control", "no-store");
-                headers.put("Access-Control-Allow-Origin", "https://" + APP_HOST);
-                return new WebResourceResponse("application/json", "utf-8", 200, "OK", headers, new ByteArrayInputStream(bytes));
+                headers.put("Content-Length", String.valueOf(bytes.length));
+                InputStream body = "HEAD".equals(method) ? new ByteArrayInputStream(new byte[0]) : new ByteArrayInputStream(bytes);
+                return new WebResourceResponse("application/json", "utf-8", 200, "OK", headers, body);
             }
 
             if (path.contains("..")) {
-                return null;
+                return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", headers, new ByteArrayInputStream(new byte[0]));
             }
 
             String assetPath = "www" + path;
+            String mime = guessMimeType(path);
+
+            if ("HEAD".equals(method)) {
+                long len = getAssetLengthFast(assets, assetPath);
+                if (len < 0) {
+                    return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, new ByteArrayInputStream(new byte[0]));
+                }
+                headers.put("Content-Length", String.valueOf(len));
+                return new WebResourceResponse(mime, isTextMime(mime) ? "utf-8" : null, 200, "OK", headers, new ByteArrayInputStream(new byte[0]));
+            }
+
             try {
                 InputStream stream = assets.open(assetPath);
-                String mime = guessMimeType(path);
-                Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "https://" + APP_HOST);
-                headers.put("Cache-Control", "no-cache");
+                long len = getAssetLengthFast(assets, assetPath);
+                if (len >= 0) {
+                    headers.put("Content-Length", String.valueOf(len));
+                }
                 return new WebResourceResponse(mime, isTextMime(mime) ? "utf-8" : null, 200, "OK", headers, stream);
             } catch (IOException e) {
-                return null;
+                Log.w(TAG, "Missing bundled asset: " + assetPath);
+                return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, new ByteArrayInputStream(new byte[0]));
+            }
+        }
+    }
+
+    private static long getAssetLengthFast(AssetManager assets, String assetPath) {
+        try (AssetFileDescriptor afd = assets.openFd(assetPath)) {
+            return afd.getLength();
+        } catch (IOException ignored) {
+            // Compressed assets cannot be opened via openFd; verify existence cleanly
+            try (InputStream is = assets.open(assetPath)) {
+                return Math.max(0, is.available());
+            } catch (IOException e) {
+                return -1;
             }
         }
     }
@@ -436,26 +663,36 @@ public class MainActivity extends Activity {
                 obj.put("id", entry[0]);
                 obj.put("path", entry[1]);
                 obj.put("label", entry[2]);
-                String assetPath = "www" + entry[1];
-                try (InputStream is = assets.open(assetPath)) {
-                    int size = 0;
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = is.read(buf)) != -1) size += n;
-                    obj.put("present", size > 0);
-                    obj.put("sizeBytes", size);
-                } catch (IOException e) {
-                    obj.put("present", false);
-                    obj.put("sizeBytes", 0);
-                }
+                long size = getAssetLengthFast(assets, "www" + entry[1]);
+                obj.put("present", size > 0);
+                obj.put("sizeBytes", Math.max(0, size));
                 files.put(obj);
             }
             JSONObject root = new JSONObject();
             root.put("source", "android-assets");
             root.put("files", files);
             return root.toString();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return "{\"files\":[]}";
+        }
+    }
+
+    private static String scanInstalledAppsJson(Context context) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
+            mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> apps = pm.queryIntentActivities(mainIntent, 0);
+            JSONArray arr = new JSONArray();
+            for (ResolveInfo ri : apps) {
+                JSONObject obj = new JSONObject();
+                obj.put("packageName", ri.activityInfo.packageName);
+                obj.put("label", String.valueOf(ri.loadLabel(pm)));
+                arr.put(obj);
+            }
+            return arr.toString();
+        } catch (Throwable e) {
+            return "[]";
         }
     }
 
@@ -467,12 +704,12 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface public boolean isNativeAndroid() { return true; }
-        @JavascriptInterface public String getVersion() { return "2.2.0"; }
+        @JavascriptInterface public String getVersion() { return "2.3.0"; }
         @JavascriptInterface public boolean isAccessibilityEnabled() { return false; }
 
         @JavascriptInterface
         public boolean hasNativeSpeech() {
-            return SpeechRecognizer.isRecognitionAvailable(context);
+            return true;
         }
 
         @JavascriptInterface
@@ -491,7 +728,7 @@ public class MainActivity extends Activity {
             try {
                 tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, null, "wp-" + System.currentTimeMillis());
                 return true;
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 return false;
             }
         }
@@ -499,7 +736,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void stopSpeaking() {
             if (tts != null) {
-                try { tts.stop(); } catch (Exception ignored) {}
+                try { tts.stop(); } catch (Throwable ignored) {}
             }
         }
 
@@ -508,7 +745,7 @@ public class MainActivity extends Activity {
             try {
                 BatteryManager bm = (BatteryManager) context.getSystemService(Context.BATTERY_SERVICE);
                 return bm != null ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : -1;
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 return -1;
             }
         }
@@ -526,7 +763,7 @@ public class MainActivity extends Activity {
                     Vibrator v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
                     if (v != null) v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
         }
 
         @JavascriptInterface
@@ -538,7 +775,7 @@ public class MainActivity extends Activity {
                     send.putExtra(Intent.EXTRA_SUBJECT, title != null ? title : "WavePilot");
                     send.putExtra(Intent.EXTRA_TEXT, text != null ? text : "");
                     startActivity(Intent.createChooser(send, "Share via"));
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             });
         }
 
@@ -550,7 +787,7 @@ public class MainActivity extends Activity {
                     Intent intent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + digits));
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(intent);
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             });
         }
 
@@ -562,36 +799,11 @@ public class MainActivity extends Activity {
             });
         }
 
-        @JavascriptInterface
-        public void openAccessibilitySettings() {
-            runOnUiThread(() -> {
-                try {
-                    Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(intent);
-                } catch (Exception ignored) {}
-            });
-        }
-
-        @JavascriptInterface
-        public boolean zoomIn() {
-            return false;
-        }
-
-        @JavascriptInterface
-        public boolean zoomOut() {
-            return false;
-        }
-
-        @JavascriptInterface
-        public boolean globalScroll(boolean down) {
-            return false;
-        }
-
-        @JavascriptInterface
-        public boolean globalSwipe(boolean right) {
-            return false;
-        }
+        @JavascriptInterface public void openAccessibilitySettings() {}
+        @JavascriptInterface public boolean zoomIn() { return false; }
+        @JavascriptInterface public boolean zoomOut() { return false; }
+        @JavascriptInterface public boolean globalScroll(boolean down) { return false; }
+        @JavascriptInterface public boolean globalSwipe(boolean right) { return false; }
 
         @JavascriptInterface
         public boolean globalBack() {
@@ -611,15 +823,12 @@ public class MainActivity extends Activity {
                     home.addCategory(Intent.CATEGORY_HOME);
                     home.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(home);
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             });
             return true;
         }
 
-        @JavascriptInterface
-        public boolean takeScreenshot() {
-            return false;
-        }
+        @JavascriptInterface public boolean takeScreenshot() { return false; }
 
         @JavascriptInterface
         public boolean openCameraForShot() {
@@ -628,13 +837,13 @@ public class MainActivity extends Activity {
                 camIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(camIntent);
                 return true;
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 try {
                     Intent fallback = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
                     fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(fallback);
                     return true;
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                     return false;
                 }
             }
@@ -642,82 +851,87 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public int volumeOn() {
-            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return -1;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+            try {
+                AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return -1;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI);
+                }
+                int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                if (current == 0 && max > 0) {
+                    int target = Math.max(1, (int) Math.round(max * 0.6));
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI);
+                    current = target;
+                }
+                return max > 0 ? Math.round((current * 100f) / max) : 0;
+            } catch (Throwable e) {
+                return -1;
             }
-            int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            if (current == 0 && max > 0) {
-                int target = Math.max(1, (int) Math.round(max * 0.6));
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, AudioManager.FLAG_SHOW_UI);
-                current = target;
-            }
-            return max > 0 ? Math.round((current * 100f) / max) : 0;
         }
 
         @JavascriptInterface
         public int volumeUp() {
-            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return -1;
-            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
-            int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            return max > 0 ? Math.round((current * 100f) / max) : 0;
+            try {
+                AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return -1;
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI);
+                int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                return max > 0 ? Math.round((current * 100f) / max) : 0;
+            } catch (Throwable e) {
+                return -1;
+            }
         }
 
         @JavascriptInterface
         public int volumeDown() {
-            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return -1;
-            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
-            int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            return max > 0 ? Math.round((current * 100f) / max) : 0;
+            try {
+                AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return -1;
+                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
+                int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                return max > 0 ? Math.round((current * 100f) / max) : 0;
+            } catch (Throwable e) {
+                return -1;
+            }
         }
 
         @JavascriptInterface
         public int volumeMuteToggle() {
-            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return -1;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
-            } else {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+            try {
+                AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return -1;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
+                } else {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, AudioManager.FLAG_SHOW_UI);
+                }
+                int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                return max > 0 ? Math.round((current * 100f) / max) : 0;
+            } catch (Throwable e) {
+                return -1;
             }
-            int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            return max > 0 ? Math.round((current * 100f) / max) : 0;
         }
 
         @JavascriptInterface
         public int getVolumePercent() {
-            AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return -1;
-            int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            return max > 0 ? Math.round((current * 100f) / max) : 0;
+            try {
+                AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+                if (am == null) return -1;
+                int current = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                return max > 0 ? Math.round((current * 100f) / max) : 0;
+            } catch (Throwable e) {
+                return -1;
+            }
         }
 
         @JavascriptInterface
         public String getInstalledAppsJson() {
-            try {
-                PackageManager pm = context.getPackageManager();
-                Intent mainIntent = new Intent(Intent.ACTION_MAIN, null);
-                mainIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-                List<ResolveInfo> apps = pm.queryIntentActivities(mainIntent, 0);
-                JSONArray arr = new JSONArray();
-                for (ResolveInfo ri : apps) {
-                    JSONObject obj = new JSONObject();
-                    obj.put("packageName", ri.activityInfo.packageName);
-                    obj.put("label", String.valueOf(ri.loadLabel(pm)));
-                    arr.put(obj);
-                }
-                return arr.toString();
-            } catch (Exception e) {
-                return "[]";
-            }
+            return cachedAppsJson != null ? cachedAppsJson : "[]";
         }
 
         @JavascriptInterface
@@ -734,7 +948,7 @@ public class MainActivity extends Activity {
                     s.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(s);
                     return "Settings";
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
             if (q.equals("phone") || q.equals("dialer")) {
                 try {
@@ -742,7 +956,7 @@ public class MainActivity extends Activity {
                     p.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(p);
                     return "Phone";
-                } catch (Exception ignored) {}
+                } catch (Throwable ignored) {}
             }
 
             try {
@@ -783,13 +997,16 @@ public class MainActivity extends Activity {
                         return bestLabel;
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Throwable ignored) {}
             return "";
         }
 
         @JavascriptInterface
         public String getModelStatusJson() {
-            return buildModelManifestJson(context.getAssets());
+            if (cachedModelManifestJson == null) {
+                cachedModelManifestJson = buildModelManifestJson(context.getAssets());
+            }
+            return cachedModelManifestJson;
         }
     }
 }

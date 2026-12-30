@@ -1337,8 +1337,8 @@ function bindEvents() {
     $('btn-toggle-preview').textContent = state.settings.cameraPreview ? 'Hide' : 'Show';
     saveSettings();
   });
-  $('btn-start-camera').addEventListener('click', startCamera);
-  $('btn-start-mock').addEventListener('click', startMockMode);
+  $('btn-start-camera')?.addEventListener('click', startCamera);
+  $('btn-start-mock')?.addEventListener('click', startMockMode);
   $('btn-camera-toggle').addEventListener('click', () => (state.cameraRunning ? stopCamera() : startCamera()));
   $('btn-mock-toggle').addEventListener('click', () => (state.settings.mockMode ? stopMockMode() : startMockMode()));
   $('btn-quick-calibrate').addEventListener('click', calibrateHeadPose);
